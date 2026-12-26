@@ -15,6 +15,10 @@ struct Config {
     Idle usize
     // Holds how long they wait.
     IdleTime time.Duration
+    // Holds the path of a socket on this machine that all requests go through,
+    // whatever their address says, or nothing. Services such as Docker listen
+    // so. Addresses still need a host, such as `http://localhost/info`.
+    Socket String
     // Holds the certificates that are trusted, as PEM. When it is empty, those
     // of the system are.
     Roots String
@@ -28,6 +32,7 @@ struct Config {
             Patience = self.Patience
             Idle = self.Idle
             IdleTime = self.IdleTime
+            Socket = text.Copy(self.Socket)
             Roots = text.Copy(self.Roots)
             IsUnchecked = self.IsUnchecked
         }
@@ -41,6 +46,7 @@ fn Usual() Config {
         Patience = time.Seconds(30)
         Idle = 8
         IdleTime = time.Seconds(60)
+        Socket = ""
         Roots = ""
         IsUnchecked = false
     }

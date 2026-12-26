@@ -3,6 +3,11 @@ package fetch
 import fakeserver
 import octets
 import std.format
+import std.fs
+import std.net
+import std.text
+import std.time
+import stream
 
 fn started($script fakeserver.Script) fakeserver.Server {
     match fakeserver.Start($script) {
@@ -299,4 +304,57 @@ test "headers" {
     expect(!all.hasWord("accept", "d"))
     all.Set("ACCEPT", "e")
     expect(all.Len() == 1)
+}
+
+task answerLocal($listener own net.LocalListener) String {
+    const accepting = spawn net.AcceptLocal($listener)
+    const accepted = $accepting.wait()
+    const net.LocalAcceptOutcome { Listener Value } = accepted
+    discard Listener
+    const connection = Value else {
+        return "nobody came"
+    }
+    const line = stream.Over($connection, time.Seconds(10)) else {
+        return "no stream"
+    }
+    const reading = line.Line(256)
+    const read = $reading.wait()
+    const got = read else {
+        return "no line"
+    }
+    const stream.Line { Stream Data } = got
+    const answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    const writing = Stream.Write(octets.FromText(answer))
+    const written = $writing.wait()
+    const after = written else {
+        return "nobody listens"
+    }
+    const closing = after.Close()
+    $closing.wait()
+    const out = Data.Text() else {
+        return "no text"
+    }
+    out
+}
+
+test "requests go through a socket on this machine" {
+    const path = "/proc/self/cwd/fetch-test.sock"
+    // It is only there after a test that was stopped.
+    discard fs.RemoveFile(path)
+    const listener = net.ListenLocal($text.Copy(path)) else {
+        panic("cannot listen")
+    }
+    const serving = spawn answerLocal($listener)
+    var config = Usual()
+    config.Socket = path
+    const client = Open(config)
+    const asking = client.Handle.Send(Get("http://localhost/info?a=b"))
+    const asked = $asking.wait()
+    expect(said(fine($asked)) == "hi")
+    const line = $serving.wait()
+    expect(line == "GET /info?a=b HTTP/1.1")
+    // The next test needs no socket.
+    discard fs.RemoveFile("/proc/self/cwd/fetch-test.sock")
+    const closing = $client.Close()
+    $closing.wait()
 }

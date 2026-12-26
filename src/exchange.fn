@@ -137,6 +137,9 @@ fn nextRequest(
 fn targetFor(route route, config Config) stream.Target {
     var out = stream.To(route.host, route.port)
     out.Timeout = config.Patience
+    if config.Socket != "" {
+        out.Host = text.Copy(config.Socket)
+    }
     if !route.isSecure return out
     var secure = tls.To(route.host)
     secure.Protocols.Push("http/1.1")

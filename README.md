@@ -24,6 +24,9 @@ Up to ten links are followed, and `Authorization` and `Cookie` are not given to
 other servers. A body in pieces cannot be sent again, so then the link is the
 answer. Set `Links` to 0 to see all of them yourself.
 
+Set `Socket` to send everything through a socket on this machine, such as
+`/var/run/docker.sock`.
+
 Headers with line breaks are refused, and so are answers that say two different
 things about their size.
 
