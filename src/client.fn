@@ -209,7 +209,7 @@ task follow(
     $request Request,
     $parts Sender<Part>
 ) Result<void, Error> {
-    const fault = request.fault()
+    const fault = request.Fault()
     match fault {
         Some(reason): {
             return .Err(reason)

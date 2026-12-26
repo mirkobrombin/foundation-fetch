@@ -4,6 +4,8 @@ import octets
 import std.concurrent
 import std.format
 import std.text
+import stream
+import tls
 import uri
 
 // What is asked of a server.
@@ -81,21 +83,50 @@ fn Post(address String, kind String, data octets.Octets) Request {
     out
 }
 
-// Where a request goes.
-struct route {
-    host String
-    port u64
-    isSecure bool
+// Where a request goes. Other versions of HTTP need it too.
+@concurrent.Transferable()
+struct Route {
+    // Holds the name or the address of the server.
+    Host String
+    // Holds its port.
+    Port u64
+    // Tells whether there is TLS.
+    IsSecure bool
     // Holds what the line `Host` says.
-    name String
+    Name String
     // Holds the path and the query.
-    path String
+    Path String
 
     // Tells one server from another.
-    fn key(self) String {
-        const kind = "s " if self.isSecure else "p "
-        kind + self.host + " " + format.U64(self.port)
+    fn Key(self) String {
+        const kind = "s " if self.IsSecure else "p "
+        kind + self.Host + " " + format.U64(self.Port)
     }
+
+    // Returns how to connect to it. The protocol is what is asked for within
+    // TLS, such as `http/1.1`.
+    fn Target(self, config Config, protocol String) stream.Target {
+        var out = stream.To(self.Host, self.Port)
+        out.Timeout = config.Patience
+        if config.Socket != "" {
+            out.Host = text.Copy(config.Socket)
+        }
+        if !self.IsSecure return out
+        var secure = tls.To(self.Host)
+        secure.Protocols.Push(text.Copy(protocol))
+        secure.Roots = text.Copy(config.Roots)
+        secure.IsUnchecked = config.IsUnchecked
+        out.Secure = .Some(secure)
+        out
+    }
+}
+
+// Reads where an address leads.
+fn RouteOf(address String) Result<Route, Error> {
+    const parsed = uri.Parse(address) else {
+        return .Err(invalid("the address is wrong"))
+    }
+    routeOf(parsed)
 }
 
 fn wordsOr(value Option<String>) String {
@@ -105,7 +136,7 @@ fn wordsOr(value Option<String>) String {
     }
 }
 
-fn routeOf(address uri.Uri) Result<route, Error> {
+fn routeOf(address uri.Uri) Result<Route, Error> {
     const kind = small(address.Scheme)
     const isSecure = kind == "https"
     if !isSecure && kind != "http" {
@@ -127,25 +158,26 @@ fn routeOf(address uri.Uri) Result<route, Error> {
         path += "?" + wordsOr(address.Query)
     }
     .Ok(
-        route {
-        host = host
-        port = port
-        isSecure = isSecure
-        name = wordsOr(address.Authority)
-        path = path
+        Route {
+        Host = host
+        Port = port
+        IsSecure = isSecure
+        Name = wordsOr(address.Authority)
+        Path = path
     }
     )
 }
 
 // Tells whether doing it twice is the same as doing it once, so that it can be
 // asked again when a connection was lost.
-fn isRepeatable(method String) bool {
+fn IsRepeatable(method String) bool {
     method == "GET" || method == "HEAD" || method == "PUT" ||
         method == "DELETE" || method == "OPTIONS"
 }
 
 methods Request {
-    fn fault(self) Option<Error> {
+    // Tells why a request cannot be sent, if so.
+    fn Fault(self) Option<Error> {
         if !isName(self.Method) return .Some(invalid("the method is wrong"))
         var isRight = true
         self.Headers.Each(
@@ -159,11 +191,11 @@ methods Request {
     }
 
     // Writes all that comes before the body.
-    fn head(self, route route, isWaiting bool) octets.Octets {
+    fn head(self, route Route, isWaiting bool) octets.Octets {
         var out = octets.New()
-        out.AddText(self.Method + " " + route.path + " HTTP/1.1\r\n")
+        out.AddText(self.Method + " " + route.Path + " HTTP/1.1\r\n")
         if self.Headers.At("host").IsNone() {
-            out.AddText("Host: " + route.name + "\r\n")
+            out.AddText("Host: " + route.Name + "\r\n")
         }
         if self.Headers.At("user-agent").IsNone() {
             out.AddText("User-Agent: foundation-fetch\r\n")

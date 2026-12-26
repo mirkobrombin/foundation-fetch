@@ -4,7 +4,6 @@ import octets
 import std.text
 import std.time
 import stream
-import tls
 import uri
 
 // Asks at one address. Returns the next request when the answer is at another
@@ -24,8 +23,8 @@ task ask(
     }
     const errands = handle.errands.clone()
     const again = copyRequest(request)
-    const key = route.key()
-    const target = targetFor(route, handle.config)
+    const key = route.Key()
+    const target = route.Target(handle.config, "http/1.1")
     const lead = leadFor(request, route)
     const Request { Method Address Headers Body Limit Links } = request
     const exchanging = spawn exchange(
@@ -117,7 +116,7 @@ fn nextRequest(
         return .None
     }
     out.Address = place.Text()
-    if route.key() != key {
+    if route.Key() != key {
         // Secrets are for the server that they were given for.
         out.Headers.Remove("authorization")
         out.Headers.Remove("cookie")
@@ -134,21 +133,6 @@ fn nextRequest(
     .Some(out)
 }
 
-fn targetFor(route route, config Config) stream.Target {
-    var out = stream.To(route.host, route.port)
-    out.Timeout = config.Patience
-    if config.Socket != "" {
-        out.Host = text.Copy(config.Socket)
-    }
-    if !route.isSecure return out
-    var secure = tls.To(route.host)
-    secure.Protocols.Push("http/1.1")
-    secure.Roots = text.Copy(config.Roots)
-    secure.IsUnchecked = config.IsUnchecked
-    out.Secure = .Some(secure)
-    out
-}
-
 // What comes before a body, and how to read the answer.
 struct lead {
     data octets.Octets
@@ -160,7 +144,7 @@ struct lead {
     isRepeatable bool
 }
 
-fn leadFor(request Request, route route) lead {
+fn leadFor(request Request, route Route) lead {
     const isFlowing = isInPieces(request.Body)
     const isWaiting = isFlowing || isLarge(request.Body)
     lead {
@@ -168,7 +152,7 @@ fn leadFor(request Request, route route) lead {
         method = text.Copy(request.Method)
         address = text.Copy(request.Address)
         isWaiting = isWaiting
-        isRepeatable = !isFlowing && isRepeatable(request.Method)
+        isRepeatable = !isFlowing && IsRepeatable(request.Method)
     }
 }
 

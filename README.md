@@ -13,6 +13,8 @@ in memory.
   `Pieces` that come from another task, with their size when it is known.
 - `Headers` keep their order, may have a name more than once and compare names
   without regard to capital letters.
+- `RouteOf` tells where an address leads and `Fault` why a request cannot be
+  sent, for those who speak HTTP in other ways.
 - An answer such as 404 is an answer, not an error. `IsFine` tells whether the
   server did what was asked.
 
