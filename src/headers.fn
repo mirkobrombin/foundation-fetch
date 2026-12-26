@@ -1,0 +1,187 @@
+package fetch
+
+import octets
+import std.concurrent
+import std.text
+import vec
+
+// A line before a body.
+@concurrent.Transferable()
+struct Header {
+    // Holds the name. Capital letters make no difference.
+    Name String
+    // Holds the value.
+    Value String
+}
+
+// The lines before a body, in their order.
+@concurrent.Transferable()
+struct Headers {
+    lines vec.Vec<Header>
+
+    // Counts the lines.
+    fn Len(self) usize {
+        self.lines.Len()
+    }
+
+    // Returns the value of the first line with a name.
+    fn At(self, name String) Option<String> {
+        const wanted = small(name)
+        var out Option<String> = .None
+        self.lines.Each(fn(at usize, one Header) void capture(&out, wanted) {
+            if out.IsNone() && text.Equal(small(one.Name), wanted) {
+                out = .Some(text.Copy(one.Value))
+            }
+        })
+        out
+    }
+
+    // Shows all lines, also those with the same name.
+    fn Each(self, visit fn(String, String) void) void {
+        self.lines.Each(fn(at usize, one Header) void capture(visit) {
+            visit(one.Name, one.Value)
+        })
+    }
+
+    // Adds a line, even when there is one with this name.
+    fn Add(&self, name String, value String) void {
+        const line = Header {
+            Name = text.Copy(name)
+            Value = text.Copy(value)
+        }
+        self.lines.Push($line)
+    }
+
+    // Puts a line in place of all those with this name.
+    fn Set(&self, name String, value String) void {
+        self.Remove(name)
+        self.Add(name, value)
+    }
+
+    // Takes all lines with a name away.
+    fn Remove(&self, name String) void {
+        const wanted = small(name)
+        const old = replace self.lines with vec.New<Header>()
+        var kept = Headers { lines = vec.New<Header>() }
+        old.Each(fn(at usize, one Header) void capture(&kept, wanted) {
+            if !text.Equal(small(one.Name), wanted) {
+                kept.Add(one.Name, one.Value)
+            }
+        })
+        const Headers { lines } = kept
+        self.lines = lines
+    }
+
+    // Returns the same lines again.
+    fn Copy(self) Headers {
+        var out = NewHeaders()
+        self.lines.Each(fn(at usize, one Header) void capture(&out) {
+            out.Add(one.Name, one.Value)
+        })
+        out
+    }
+
+    // Tells whether the value of a name has a word between its commas.
+    fn hasWord(self, name String, word String) bool {
+        const wanted = small(name)
+        var out = false
+        self.lines.Each(
+            fn(at usize, one Header) void capture(&out, wanted, word) {
+                if text.Equal(small(one.Name), wanted) {
+                    out = out || holdsWord(one.Value, word)
+                }
+            }
+        )
+        out
+    }
+}
+
+// Starts without lines.
+fn NewHeaders() Headers {
+    Headers { lines = vec.New<Header>() }
+}
+
+// Changes the capital letters of ASCII to small ones.
+fn small(value String) String {
+    var data = octets.FromText(value)
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code >= 65 && code <= 90 {
+            data.Set(at, code + 32)
+        }
+        at += 1
+    }
+    wordsOf(data)
+}
+
+fn wordsOf(data octets.Octets) String {
+    const out = data.Text() else {
+        return ""
+    }
+    out
+}
+
+fn isSpace(code u64) bool {
+    code == 32 || code == 9
+}
+
+// Returns the bytes without spaces before and after them.
+fn trimmed(data octets.Octets, from usize, to usize) octets.Octets {
+    var start = from
+    var end = to
+    while start < end && isSpace(data.At(start)) {
+        start += 1
+    }
+    while end > start && isSpace(data.At(end - 1)) {
+        end -= 1
+    }
+    data.Part(start, end)
+}
+
+fn holdsWord(value String, word String) bool {
+    const data = octets.FromText(small(value))
+    const wanted = octets.FromText(word)
+    var from usize = 0
+    while from <= data.Len() {
+        var end = data.Len()
+        match data.Find(44, from) {
+            Some(place): {
+                end = place
+            }
+            None: {}
+        }
+        if trimmed(data, from, end).Equal(wanted) return true
+        from = end + 1
+    }
+    false
+}
+
+// Tells whether a name of a line, or of a method, has only letters that it may
+// have.
+fn isName(value String) bool {
+    const data = octets.FromText(value)
+    if data.IsEmpty() return false
+    const signs = octets.FromText("!#$%&'*+-.^_`|~")
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        const isLetter = (code | 32) >= 97 && (code | 32) <= 122
+        const isDigit = code >= 48 && code <= 57
+        if !isLetter && !isDigit && signs.Find(code, 0).IsNone() return false
+        at += 1
+    }
+    true
+}
+
+// Tells whether a value cannot end its line, so that nobody can add lines.
+fn isValue(value String) bool {
+    const data = octets.FromText(value)
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        if code < 32 && code != 9 || code == 127 return false
+        at += 1
+    }
+    true
+}

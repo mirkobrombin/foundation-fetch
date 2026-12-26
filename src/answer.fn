@@ -1,0 +1,382 @@
+package fetch
+
+import octets
+import std.concurrent
+import std.parse
+import std.text
+import stream
+
+// The start of an answer.
+@concurrent.Transferable()
+struct Head {
+    // Holds the number that tells what came of it, such as 200 or 404.
+    Status u64
+    // Holds the lines before the body.
+    Headers Headers
+    // Holds where the answer came from, which may be another address than the
+    // one asked for.
+    Address String
+}
+
+// A piece of an answer.
+enum Part {
+    // Comes first.
+    Head(head Head)
+    // Holds bytes of the body.
+    Data(data octets.Octets)
+    // Tells that all has come. This is the last piece.
+    End
+    // Tells what went wrong. This is the last piece.
+    Failed(error Error)
+}
+
+// How the end of a body is found.
+enum extent {
+    // There are so many bytes.
+    counted(size u64)
+    // Each piece tells its size.
+    chunked
+    // The connection ends.
+    open
+}
+
+// The start of an answer, and what it says of the connection.
+struct opening {
+    head Head
+    extent extent
+    isLasting bool
+}
+
+struct openingRead {
+    opening opening
+    line own stream.Stream
+}
+
+// Reads the start of an answer, or of one that only says to go on.
+task readOpening(
+    $line own stream.Stream,
+    $method String,
+    $address String
+) Result<openingRead, Error> {
+    const reading = line.Line(65536)
+    const first = $reading.wait()
+    const start = first else reason {
+        return .Err(network($reason))
+    }
+    const stream.Line { Stream as after Data as words } = start
+    const status = statusOf(words) else {
+        return .Err(damaged("it does not start as one"))
+    }
+    const isOld = words.At(7) == 48
+    const collecting = spawn readHeaders($after)
+    const collected = $collecting.wait()
+    const lines = collected else reason {
+        return .Err(reason)
+    }
+    const headersRead { headers line as rest } = lines
+    const framed = extentOf(method, status, headers)
+    const extent = framed else reason {
+        return .Err(reason)
+    }
+    var isLasting = !headers.hasWord("connection", "close")
+    if isOld {
+        isLasting = headers.hasWord("connection", "keep-alive")
+    }
+    const head = Head {
+        Status = status
+        Headers = headers
+        Address = address
+    }
+    const opening = opening {
+        head = head
+        extent = extent
+        isLasting = isLasting
+    }
+    .Ok(openingRead { opening = opening line = rest })
+}
+
+// Reads the number of a line such as `HTTP/1.1 200 OK`.
+fn statusOf(line octets.Octets) Option<u64> {
+    if line.Len() < 12 return .None
+    if !line.Holds(octets.FromText("HTTP/1."), 0) return .None
+    if line.At(8) != 32 return .None
+    if line.Len() > 12 && line.At(12) != 32 return .None
+    var out u64 = 0
+    var at usize = 9
+    while at < 12 {
+        const code = line.At(at)
+        if code < 48 || code > 57 return .None
+        out = out * 10 + code - 48
+        at += 1
+    }
+    if out < 100 return .None
+    .Some(out)
+}
+
+struct headersRead {
+    headers Headers
+    line own stream.Stream
+}
+
+// Reads lines up to an empty one.
+task readHeaders($line own stream.Stream) Result<headersRead, Error> {
+    var out = NewHeaders()
+    var current = line
+    while out.Len() < 256 {
+        const reading = current.Line(65536)
+        const read = $reading.wait()
+        const next = read else reason {
+            return .Err(network($reason))
+        }
+        const stream.Line { Stream as after Data as words } = next
+        if words.IsEmpty() {
+            return .Ok(headersRead { headers = out line = after })
+        }
+        current = after
+        const isRight = addLine(&out, words)
+        if !isRight return .Err(damaged("a header is wrong"))
+    }
+    .Err(damaged("it has too many headers"))
+}
+
+fn addLine(&out Headers, line octets.Octets) bool {
+    const place = line.Find(58, 0) else {
+        return false
+    }
+    const name = wordsOf(line.Part(0, place))
+    // A space before the colon has been used to fool programs in between.
+    if !isName(name) return false
+    out.Add(name, readable(trimmed(line, place + 1, line.Len())))
+    true
+}
+
+// Old servers send letters that are not UTF-8.
+fn readable(data octets.Octets) String {
+    match data.Text() {
+        Some(words): words
+        None: {
+            var out = octets.New()
+            var at usize = 0
+            while at < data.Len() {
+                out.PushCode(data.At(at))
+                at += 1
+            }
+            wordsOf(out)
+        }
+    }
+}
+
+fn extentOf(
+    method String,
+    status u64,
+    headers Headers
+) Result<extent, Error> {
+    if method == "HEAD" || status < 200 || status == 204 || status == 304 {
+        return .Ok(.counted(size = 0))
+    }
+    match headers.At("transfer-encoding") {
+        Some(words): {
+            if small(words) == "chunked" return .Ok(.chunked)
+            return .Err(damaged("its coding is unknown"))
+        }
+        None: {}
+    }
+    const known = headers.At("content-length") else {
+        return .Ok(.open)
+    }
+    const size = parse.U64(known) else {
+        return .Err(damaged("its size is wrong"))
+    }
+    var isSame = true
+    headers.Each(
+        fn(name String, value String) void capture(&isSame, known) {
+            if text.Equal(small(name), "content-length") {
+                isSame = isSame && text.Equal(value, known)
+            }
+        }
+    )
+    if !isSame return .Err(damaged("it has two sizes"))
+    .Ok(.counted(size = size))
+}
+
+// Reads the size of a piece, which comes in sixteenths, before a semicolon.
+fn chunkSize(line octets.Octets) Option<u64> {
+    var end = line.Len()
+    match line.Find(59, 0) {
+        Some(place): {
+            end = place
+        }
+        None: {}
+    }
+    const digits = trimmed(line, 0, end)
+    if digits.IsEmpty() || digits.Len() > 15 return .None
+    var out u64 = 0
+    var at usize = 0
+    while at < digits.Len() {
+        const value = hexOf(digits.At(at)) else {
+            return .None
+        }
+        out = out * 16 + value
+        at += 1
+    }
+    .Some(out)
+}
+
+fn hexOf(code u64) Option<u64> {
+    if code >= 48 && code <= 57 return .Some(code - 48)
+    const letter = code | 32
+    if letter >= 97 && letter <= 102 return .Some(letter - 87)
+    .None
+}
+
+// Passes the body on. Gives the connection back when it is at the end of the
+// answer and may serve again.
+task readBody(
+    $line own stream.Stream,
+    $extent extent,
+    $parts Sender<Part>
+) Result<Option<own stream.Stream>, Error> {
+    match extent {
+        counted(size): {
+            const passing = spawn pass($line, size, $parts)
+            const passed = $passing.wait()
+            match passed {
+                Ok(rest): .Ok(.Some(rest))
+                Err(reason): .Err(reason)
+            }
+        }
+        chunked: {
+            const passing = spawn passChunks($line, $parts)
+            const passed = $passing.wait()
+            match passed {
+                Ok(rest): .Ok(.Some(rest))
+                Err(reason): .Err(reason)
+            }
+        }
+        open: {
+            const passing = spawn passAll($line, $parts)
+            const passed = $passing.wait()
+            match passed {
+                Ok: .Ok(.None)
+                Err(reason): .Err(reason)
+            }
+        }
+    }
+}
+
+fn pieceOf(left u64) usize {
+    if left > 262144 return 262144
+    usize.From(left)
+}
+
+// Passes some bytes on.
+task pass(
+    $line own stream.Stream,
+    size u64,
+    $parts Sender<Part>
+) Result<own stream.Stream, Error> {
+    var current = line
+    var left = size
+    while left > 0 {
+        if current.Len() == 0 {
+            // Whoever reads much at once gets it much faster.
+            const reading = current.Need(pieceOf(left))
+            const read = $reading.wait()
+            const next = read else reason {
+                return .Err(network($reason))
+            }
+            current = next
+        }
+        var count = current.Len()
+        if u64.From(count) > left {
+            count = usize.From(left)
+        }
+        const sent = parts.send(.Data(data = current.Take(count)))
+        sent else {
+            // Nobody wants the rest.
+            return .Err(.Gone)
+        }
+        left -= u64.From(count)
+    }
+    .Ok(current)
+}
+
+task passChunks(
+    $line own stream.Stream,
+    $parts Sender<Part>
+) Result<own stream.Stream, Error> {
+    var current = line
+    while true {
+        const reading = current.Line(4096)
+        const read = $reading.wait()
+        const next = read else reason {
+            return .Err(network($reason))
+        }
+        const stream.Line { Stream as after Data as words } = next
+        const size = chunkSize(words) else {
+            return .Err(damaged("a piece has no size"))
+        }
+        if size == 0 {
+            // There may be more headers, which say nothing of the connection.
+            const ending = spawn readHeaders($after)
+            const ended = $ending.wait()
+            const last = ended else reason {
+                return .Err(reason)
+            }
+            const headersRead { headers line as rest } = last
+            return .Ok(rest)
+        }
+        const passing = spawn pass($after, size, parts.clone())
+        const passed = $passing.wait()
+        const behind = passed else reason {
+            return .Err(reason)
+        }
+        const closing = behind.Line(2)
+        const closed = $closing.wait()
+        const end = closed else reason {
+            return .Err(network($reason))
+        }
+        const stream.Line { Stream as rest Data as nothing } = end
+        if !nothing.IsEmpty() {
+            return .Err(damaged("a piece is longer than it says"))
+        }
+        current = rest
+    }
+    .Ok(current)
+}
+
+// Passes everything on until the connection ends.
+task passAll(
+    $line own stream.Stream,
+    $parts Sender<Part>
+) Result<void, Error> {
+    var current = line
+    while true {
+        if current.Len() > 0 {
+            const count = current.Len()
+            const sent = parts.send(.Data(data = current.Take(count)))
+            sent else {
+                return .Err(.Gone)
+            }
+        }
+        const reading = current.More()
+        const read = $reading.wait()
+        match read {
+            Ok(next): {
+                current = next
+            }
+            Err(reason): {
+                if isClosed(reason) return .Ok
+                return .Err(network($reason))
+            }
+        }
+    }
+    .Ok
+}
+
+fn isClosed(error stream.Error) bool {
+    match error {
+        Closed: true
+        _: false
+    }
+}

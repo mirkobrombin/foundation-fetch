@@ -1,0 +1,302 @@
+package fetch
+
+import fakeserver
+import octets
+import std.format
+
+fn started($script fakeserver.Script) fakeserver.Server {
+    match fakeserver.Start($script) {
+        Ok(server): server
+        Err(reason): panic(reason)
+    }
+}
+
+fn at(server fakeserver.Server, path String) String {
+    "http://127.0.0.1:" + format.U64(server.Port) + path
+}
+
+// Makes a request whose bytes do not depend on the port of the server.
+fn asked(method String, server fakeserver.Server, path String) Request {
+    var out = New(method, at(server, path))
+    out.Headers.Add("Host", "test")
+    out
+}
+
+// Writes the start of such a request, up to the lines about the body.
+fn start(method String, path String) String {
+    method + " " + path + " HTTP/1.1\r\nUser-Agent: foundation-fetch\r\n" +
+        "Accept: */*\r\nHost: test\r\n"
+}
+
+fn fine($result Result<Response, Error>) Response {
+    match result {
+        Ok(response): response
+        Err(reason): panic(Reason(reason))
+    }
+}
+
+fn said(response Response) String {
+    const out = response.Text() else {
+        return "no text"
+    }
+    out
+}
+
+fn faultOf($result Result<Response, Error>) String {
+    match result {
+        Ok(response): "nothing"
+        Err(reason): Reason(reason)
+    }
+}
+
+fn checked($server fakeserver.Server) void {
+    const fakeserver.Server { Host Port Done } = server
+    const wrong = $Done.wait()
+    if wrong != "" {
+        panic(wrong)
+    }
+}
+
+fn answerTo(answer String) Result<Response, Error> {
+    var script = fakeserver.NewScript()
+    script.ExpectText(start("GET", "/") + "\r\n")
+    script.SendText(answer)
+    script.Leave()
+    const server = started($script)
+    const client = Open(Usual())
+    const sending = client.Handle.Send(asked("GET", server, "/"))
+    const out = $sending.wait()
+    checked($server)
+    out
+}
+
+test "answers of all shapes" {
+    const start = "HTTP/1.1 200 OK\r\n"
+    const counted = answerTo(start + "Content-Length: 5\r\n\r\nhello")
+    expect(said(fine($counted)) == "hello")
+    const open = answerTo("HTTP/1.0 200\r\n\r\nuntil the end")
+    expect(said(fine($open)) == "until the end")
+    const chunks = "5\r\nhello\r\n6;a=b\r\n world\r\n0\r\nx: y\r\n\r\n"
+    const pieces = answerTo(
+        start + "Transfer-Encoding: chunked\r\n\r\n" + chunks
+    )
+    expect(said(fine($pieces)) == "hello world")
+    const later = answerTo(
+        "HTTP/1.1 103 Early\r\nLink: a\r\n\r\nHTTP/1.1 204 No\r\nA: b\r\n\r\n"
+    )
+    const response = fine($later)
+    expect(response.Status == 204)
+    expect(response.IsFine())
+    const line = response.Headers.At("a") else {
+        panic("the header is missing")
+    }
+    expect(line == "b")
+    expect(response.Headers.Len() == 1)
+}
+
+test "wrong answers" {
+    const start = "HTTP/1.1 200 OK\r\n"
+    const short = answerTo(start + "Content-Length: 5\r\n\r\nhell")
+    expect(faultOf($short) == "the connection has ended")
+    const twice = answerTo(
+        start + "Content-Length: 5\r\nContent-Length: 6\r\n\r\nhello!"
+    )
+    expect(faultOf($twice) == "the answer is wrong: it has two sizes")
+    const strange = answerTo(start + "Transfer-Encoding: gzip\r\n\r\n")
+    expect(faultOf($strange) == "the answer is wrong: its coding is unknown")
+    const spaced = answerTo(start + "Content-Length : 5\r\n\r\nhello")
+    expect(faultOf($spaced) == "the answer is wrong: a header is wrong")
+    const other = answerTo("SSH-2.0-OpenSSH_9.6\r\n")
+    expect(faultOf($other) == "the answer is wrong: it does not start as one")
+    const long = answerTo(
+        start + "Transfer-Encoding: chunked\r\n\r\n2\r\nabc\r\n0\r\n\r\n"
+    )
+    const fault = "the answer is wrong: a piece is longer than it says"
+    expect(faultOf($long) == fault)
+}
+
+test "one connection serves several requests" {
+    var script = fakeserver.NewScript()
+    script.ExpectText(start("GET", "/a?b=c") + "\r\n")
+    script.SendText("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")
+    script.ExpectText(start("HEAD", "/b") + "\r\n")
+    script.SendText("HTTP/1.1 404 No\r\nContent-Length: 9\r\n\r\n")
+    script.ExpectText(start("POST", "/c") + "Content-Length: 2\r\n\r\nhi")
+    script.SendText("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n")
+    script.SendText("Connection: close\r\n\r\n")
+    script.ExpectEnd()
+    script.ExpectText(start("DELETE", "/d") + "\r\n")
+    script.SendText("HTTP/1.1 204 No\r\n\r\n")
+    // The server ends a connection that waits, and the client notices.
+    script.Leave()
+    script.ExpectText(start("GET", "/e") + "\r\n")
+    script.SendText("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\ne")
+    script.Leave()
+    const server = started($script)
+    const client = Open(Usual())
+    const first = client.Handle.Send(asked("GET", server, "/a?b=c"))
+    const one = $first.wait()
+    expect(said(fine($one)) == "a")
+    const second = client.Handle.Send(asked("HEAD", server, "/b"))
+    const two = $second.wait()
+    expect(fine($two).Status == 404)
+    var post = asked("POST", server, "/c")
+    post.Body = .Whole(data = octets.FromText("hi"))
+    const third = client.Handle.Send($post)
+    const three = $third.wait()
+    expect(fine($three).IsFine())
+    const fourth = client.Handle.Send(asked("DELETE", server, "/d"))
+    const four = $fourth.wait()
+    expect(fine($four).Status == 204)
+    const fifth = client.Handle.Send(asked("GET", server, "/e"))
+    const five = $fifth.wait()
+    expect(said(fine($five)) == "e")
+    const closing = $client.Close()
+    $closing.wait()
+    checked($server)
+}
+
+test "links are followed" {
+    var script = fakeserver.NewScript()
+    var post = start("POST", "/a/b") + "Authorization: x\r\n"
+    script.ExpectText(post + "Content-Length: 2\r\n\r\nhi")
+    script.SendText("HTTP/1.1 307 Go\r\nLocation: ../c?d#e\r\n\r\n")
+    script.ExpectEnd()
+    post = start("POST", "/c?d") + "Authorization: x\r\n"
+    script.ExpectText(post + "Content-Length: 2\r\n\r\nhi")
+    script.SendText("HTTP/1.1 303 Go\r\nLocation: /f\r\n\r\n")
+    script.ExpectEnd()
+    script.ExpectText(start("GET", "/f") + "Authorization: x\r\n\r\n")
+    script.SendText("HTTP/1.1 302 Go\r\nLocation: /g\r\n")
+    script.SendText("Content-Length: 4\r\n\r\ngone")
+    const server = started($script)
+    const client = Open(Usual())
+    var request = asked("POST", server, "/a/b")
+    request.Headers.Add("Authorization", "x")
+    request.Body = .Whole(data = octets.FromText("hi"))
+    request.Links = 2
+    const sending = client.Handle.Send($request)
+    const sent = $sending.wait()
+    const response = fine($sent)
+    // This was one link too many, so it is the answer.
+    expect(response.Status == 302)
+    expect(said(response) == "gone")
+    expect(response.Address == at(server, "/f"))
+    checked($server)
+}
+
+test "secrets do not go to other servers" {
+    var script = fakeserver.NewScript()
+    script.Skip(84)
+    script.SendText("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    const other = started($script)
+    var first = fakeserver.NewScript()
+    first.ExpectText(start("GET", "/") + "Cookie: x\r\n\r\n")
+    first.SendText("HTTP/1.1 302 Go\r\nLocation: " + at(other, "/"))
+    first.SendText("\r\n\r\n")
+    const server = started($first)
+    const client = Open(Usual())
+    var request = asked("GET", server, "/")
+    request.Headers.Add("Cookie", "x")
+    const sending = client.Handle.Send($request)
+    const sent = $sending.wait()
+    expect(fine($sent).IsFine())
+    checked($server)
+    // There were just as many bytes as without the cookie.
+    checked($other)
+}
+
+task feed($pieces Sender<Feed>, isWhole bool) void {
+    // The client may have given up.
+    discard pieces.send(.Data(data = octets.FromText("hello")))
+    // The same is true for the others.
+    discard pieces.send(.Data(data = octets.New()))
+    // An empty piece does not end the body.
+    discard pieces.send(.Data(data = octets.FromText(" you")))
+    if isWhole {
+        // The same as above.
+        discard pieces.send(.End)
+    }
+}
+
+test "a body is sent in pieces" {
+    var script = fakeserver.NewScript()
+    script.ExpectText(
+        start("PUT", "/") + "Transfer-Encoding: chunked\r\n" +
+        "Expect: 100-continue\r\n\r\n"
+    )
+    script.SendText("HTTP/1.1 100 Continue\r\n\r\n")
+    script.ExpectText("0000000000000005\r\nhello\r\n")
+    script.ExpectText("0000000000000004\r\n you\r\n0\r\n\r\n")
+    script.SendText("HTTP/1.1 201 Made\r\nContent-Length: 0\r\n\r\n")
+    script.Leave()
+    script.ExpectText(
+        start("PUT", "/") + "Content-Length: 9\r\n" +
+        "Expect: 100-continue\r\n\r\n"
+    )
+    script.SendText("HTTP/1.1 100 Continue\r\n\r\n")
+    script.ExpectText("hello you")
+    script.SendText("HTTP/1.1 201 Made\r\nContent-Length: 0\r\n\r\n")
+    script.Leave()
+    script.ExpectText(
+        start("PUT", "/") + "Content-Length: 9\r\n" +
+        "Expect: 100-continue\r\n\r\n"
+    )
+    script.SendText("HTTP/1.1 403 No\r\nContent-Length: 2\r\n\r\nno")
+    script.ExpectEnd()
+    const server = started($script)
+    expect(inPieces(server, .None, true) == "201")
+    expect(inPieces(server, .Some(9), true) == "201")
+    // The server does not want it, and is not given it.
+    expect(inPieces(server, .Some(9), true) == "403")
+    checked($server)
+}
+
+fn inPieces(
+    server fakeserver.Server,
+    size Option<u64>,
+    isWhole bool
+) String {
+    const Channel { sender receiver } = channel<Feed>(8)
+    const feeding = spawn feed($sender, isWhole)
+    $feeding.wait()
+    var request = asked("PUT", server, "/")
+    const source = Source { Feed = receiver Size = size }
+    request.Body = .Pieces(source = source)
+    const client = Open(Usual())
+    const sending = client.Handle.Send($request)
+    const sent = $sending.wait()
+    match sent {
+        Ok(response): format.U64(response.Status)
+        Err(reason): Reason(reason)
+    }
+}
+
+test "wrong requests are not sent" {
+    const client = Open(Usual())
+    const none = client.Handle.Send(Get("ftp://example.com/"))
+    const first = $none.wait()
+    const notWeb = "the request is wrong: the address is not of the web"
+    expect(faultOf($first) == notWeb)
+    var bad = Get("http://127.0.0.1:1/")
+    bad.Headers.Add("a", "b\r\nc: d")
+    const sending = client.Handle.Send($bad)
+    const second = $sending.wait()
+    expect(faultOf($second) == "the request is wrong: a header is wrong")
+    var size = Get("http://127.0.0.1:1/")
+    size.Headers.Add("Content-Length", "5")
+    const third = client.Handle.Send($size)
+    const last = $third.wait()
+    expect(faultOf($last) == "the request is wrong: a header is wrong")
+}
+
+test "headers" {
+    var all = NewHeaders()
+    all.Add("Accept", "a")
+    all.Add("accept", "B , c")
+    expect(all.hasWord("ACCEPT", "b"))
+    expect(all.hasWord("accept", "c"))
+    expect(!all.hasWord("accept", "d"))
+    all.Set("ACCEPT", "e")
+    expect(all.Len() == 1)
+}

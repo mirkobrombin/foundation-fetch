@@ -1,0 +1,226 @@
+package fetch
+
+import octets
+import std.concurrent
+import std.text
+import std.time
+
+// Tells how a client connects.
+@concurrent.Transferable()
+struct Config {
+    // Holds how long connecting may take, and each time of waiting for the
+    // server.
+    Patience time.Duration
+    // Counts the connections to one server that may wait for the next request.
+    Idle usize
+    // Holds how long they wait.
+    IdleTime time.Duration
+    // Holds the certificates that are trusted, as PEM. When it is empty, those
+    // of the system are.
+    Roots String
+    // Tells whether any certificate is taken. Then anybody in between can read
+    // and change everything, so this is only for tests.
+    IsUnchecked bool
+
+    // Returns the same settings again.
+    fn Copy(self) Config {
+        Config {
+            Patience = self.Patience
+            Idle = self.Idle
+            IdleTime = self.IdleTime
+            Roots = text.Copy(self.Roots)
+            IsUnchecked = self.IsUnchecked
+        }
+    }
+}
+
+// Returns the usual settings: half a minute of patience, and up to eight
+// connections that wait for a minute.
+fn Usual() Config {
+    Config {
+        Patience = time.Seconds(30)
+        Idle = 8
+        IdleTime = time.Seconds(60)
+        Roots = ""
+        IsUnchecked = false
+    }
+}
+
+// Sends requests, any number at the same time. Give each task a clone of it.
+@concurrent.Transferable()
+struct Handle {
+    config Config
+    errands Sender<errand>
+
+    // Returns another handle to the same client.
+    fn Clone(self) Handle {
+        Handle { config = self.config.Copy() errands = self.errands.clone() }
+    }
+
+    // Sends a request and waits for the whole answer.
+    fn Send(self, $request Request) Task<Result<Response, Error>> {
+        const limit = request.Limit
+        const flow = self.Flow($request)
+        spawn gather($flow, limit)
+    }
+
+    // Sends a request and gives the answer piece by piece, however large it is.
+    fn Flow(self, $request Request) Flow {
+        const Channel { sender receiver } = channel<Part>(4)
+        Flow {
+            Parts = receiver
+            Sending = spawn answer(self.Clone(), $request, $sender)
+        }
+    }
+}
+
+// An answer that comes piece by piece.
+struct Flow {
+    // Gives the pieces, in order. Dropping it ends the connection when there
+    // is more to come.
+    Parts Receiver<Part>
+    // Holds the task that sends the request. Keep it as long as `Parts`.
+    Sending Task<void>
+}
+
+// A whole answer.
+@concurrent.Transferable()
+struct Response {
+    // Holds the number that tells what came of it, such as 200 or 404.
+    Status u64
+    // Holds the lines before the body.
+    Headers Headers
+    // Holds where the answer came from, which may be another address than the
+    // one asked for.
+    Address String
+    // Holds the body.
+    Body octets.Octets
+
+    // Tells whether the server did what was asked.
+    fn IsFine(self) bool {
+        self.Status >= 200 && self.Status < 300
+    }
+
+    // Returns the body as a text, or nothing when it is not UTF-8.
+    fn Text(self) Option<String> {
+        self.Body.Text()
+    }
+}
+
+task gather($flow Flow, limit usize) Result<Response, Error> {
+    const Flow { Parts Sending } = flow
+    var head Option<Head> = .None
+    var body = octets.New()
+    while true {
+        const received = Parts.receive()
+        const part = received else {
+            discard Sending
+            return .Err(.Gone)
+        }
+        match part {
+            Head(first): {
+                head = .Some(first)
+            }
+            Data(data): {
+                if data.Len() > limit - body.Len() return .Err(.TooLarge)
+                body.Add(data)
+            }
+            End: {
+                return responseOf($head, $body)
+            }
+            Failed(error): {
+                return .Err(error)
+            }
+        }
+    }
+    .Err(.Gone)
+}
+
+fn responseOf(
+    $head Option<Head>,
+    $body octets.Octets
+) Result<Response, Error> {
+    const known = head else {
+        return .Err(.Gone)
+    }
+    const Head { Status Headers Address } = known
+    .Ok(
+        Response {
+        Status = Status
+        Headers = Headers
+        Address = Address
+        Body = body
+    }
+    )
+}
+
+// Asks servers over connections that it keeps for the next request.
+struct Client {
+    // Sends requests.
+    Handle Handle
+    keeping Task<void>
+
+    // Closes the connections. It waits until all clones of the handle are gone.
+    fn Close($self) Task<void> {
+        const Client { Handle keeping } = self
+        discard Handle
+        keeping
+    }
+}
+
+// Makes a client. It connects when there is something to ask.
+fn Open(config Config) own Client {
+    const Channel { sender receiver } = channel<errand>(16)
+    const handle = Handle { config = config.Copy() errands = sender }
+    own Client {
+        Handle = handle
+        keeping = spawn keep($receiver, config.Idle, config.IdleTime)
+    }
+}
+
+// Answers a request, also when that means to ask at several addresses.
+task answer(
+    $handle Handle,
+    $request Request,
+    $parts Sender<Part>
+) void {
+    const following = spawn follow($handle, $request, parts.clone())
+    const done = $following.wait()
+    match done {
+        Ok: {
+            // Whoever asked may be gone.
+            discard parts.send(.End)
+        }
+        Err(reason): {
+            // The same as above.
+            discard parts.send(.Failed(error = reason))
+        }
+    }
+}
+
+task follow(
+    $handle Handle,
+    $request Request,
+    $parts Sender<Part>
+) Result<void, Error> {
+    const fault = request.fault()
+    match fault {
+        Some(reason): {
+            return .Err(reason)
+        }
+        None: {}
+    }
+    var next = request
+    while true {
+        const asking = spawn ask(handle.Clone(), $next, parts.clone())
+        const asked = $asking.wait()
+        const outcome = asked else reason {
+            return .Err(reason)
+        }
+        const other = outcome else {
+            return .Ok
+        }
+        next = other
+    }
+    .Ok
+}

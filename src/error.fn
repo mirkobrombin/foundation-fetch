@@ -1,0 +1,42 @@
+package fetch
+
+import std.text
+import stream
+
+// Tells why there is no answer. An answer that says that something is wrong is
+// none of these: look at its `Status`.
+enum Error {
+    // The request cannot be sent as it is, for the reason given.
+    Invalid(reason String)
+    // The connection failed.
+    Network(error stream.Error)
+    // The server does not speak HTTP as it should, for the reason given.
+    Damaged(reason String)
+    // The body is larger than the request allows.
+    TooLarge
+    // The client was closed.
+    Gone
+}
+
+// Returns an error in words.
+fn Reason(error Error) String {
+    match error {
+        Invalid(reason): "the request is wrong: " + reason
+        Network(error): stream.Reason(error)
+        Damaged(reason): "the answer is wrong: " + reason
+        TooLarge: "the answer is too large"
+        Gone: "the client is gone"
+    }
+}
+
+fn invalid(reason String) Error {
+    .Invalid(reason = text.Copy(reason))
+}
+
+fn damaged(reason String) Error {
+    .Damaged(reason = text.Copy(reason))
+}
+
+fn network($error stream.Error) Error {
+    .Network(error = error)
+}

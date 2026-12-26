@@ -1,0 +1,132 @@
+package fetch
+
+import std.concurrent
+import std.text
+import std.time
+import stream
+import vec
+
+// A connection that waits for the next request.
+struct idle {
+    key String
+    line own stream.Stream
+    since time.MonotonicInstant
+}
+
+// What the keeper of the connections is asked for.
+enum errand {
+    // Asks for a connection to a server.
+    take(want want)
+    // Brings one back.
+    keep(kept kept)
+}
+
+@concurrent.Transferable()
+struct want {
+    key String
+    reply Sender<Option<own stream.Stream>>
+}
+
+@concurrent.Transferable()
+struct kept {
+    key String
+    line own stream.Stream
+}
+
+// Keeps connections until nobody can ask for them any more.
+task keep(
+    $errands Receiver<errand>,
+    most usize,
+    patience time.Duration
+) void {
+    var lines = vec.New<idle>()
+    while true {
+        const received = errands.receive()
+        const next = received else {
+            break
+        }
+        forget(&lines, patience)
+        match next {
+            take(want): {
+                const want { key reply } = want
+                // Whoever asked may be gone, and the connection ends then.
+                discard reply.send(found(&lines, key))
+            }
+            keep(kept): {
+                const kept { key line } = kept
+                if countOf(lines, key) < most {
+                    const since = time.MonotonicNow()
+                    lines.Push(idle { key = key line = line since = since })
+                }
+            }
+        }
+    }
+}
+
+// Drops the connections that nobody wanted for a while. The oldest ones come
+// first.
+fn forget(&lines vec.Vec<idle>, patience time.Duration) void {
+    const now = time.MonotonicNow()
+    while true {
+        var isOld = false
+        const isThere = lines.Visit(
+            0,
+            fn(one idle) void capture(&isOld, now, patience) {
+                const age = now.Since(one.since) else {
+                    return
+                }
+                isOld = age.Nanoseconds() > patience.Nanoseconds()
+            }
+        )
+        if !isThere || !isOld return
+        // It closes when it is dropped.
+        discard lines.Remove(0)
+    }
+}
+
+fn countOf(lines vec.Vec<idle>, key String) usize {
+    var out usize = 0
+    lines.Each(fn(at usize, one idle) void capture(&out, key) {
+        if text.Equal(one.key, key) {
+            out += 1
+        }
+    })
+    out
+}
+
+// Takes the connection to a server that was used last.
+fn found(&lines vec.Vec<idle>, key String) Option<own stream.Stream> {
+    var place Option<usize> = .None
+    lines.Each(fn(at usize, one idle) void capture(&place, key) {
+        if text.Equal(one.key, key) {
+            place = .Some(at)
+        }
+    })
+    const at = place else {
+        return .None
+    }
+    const taken = lines.Remove(at) else {
+        return .None
+    }
+    const idle { key as same line since } = taken
+    .Some(line)
+}
+
+// Asks for a connection that is there already.
+task reused(
+    $errands Sender<errand>,
+    $key String
+) Option<own stream.Stream> {
+    const Channel { sender receiver } =
+        channel<Option<own stream.Stream>>(1)
+    const want = want { key = key reply = sender }
+    const sent = errands.send(.take(want = want))
+    sent else {
+        return .None
+    }
+    const received = receiver.receive()
+    const line = received else {
+        return .None
+    }
+    line
+}

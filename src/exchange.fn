@@ -1,0 +1,486 @@
+package fetch
+
+import octets
+import std.text
+import std.time
+import stream
+import tls
+import uri
+
+// Asks at one address. Returns the next request when the answer is at another
+// one.
+task ask(
+    $handle Handle,
+    $request Request,
+    $parts Sender<Part>
+) Result<Option<Request>, Error> {
+    const parsed = uri.Parse(request.Address)
+    const address = parsed else {
+        return .Err(invalid("the address is wrong"))
+    }
+    const found = routeOf(address)
+    const route = found else reason {
+        return .Err(reason)
+    }
+    const errands = handle.errands.clone()
+    const again = copyRequest(request)
+    const key = route.key()
+    const target = targetFor(route, handle.config)
+    const lead = leadFor(request, route)
+    const Request { Method Address Headers Body Limit Links } = request
+    const exchanging = spawn exchange(
+        handle.errands.clone(),
+        $target,
+        text.Copy(key),
+        $lead,
+        $Body
+    )
+    const exchanged = $exchanging.wait()
+    const answered = exchanged else reason {
+        return .Err(reason)
+    }
+    const openingRead { opening line } = answered
+    const opening { head extent isLasting } = opening
+    const next = nextRequest($again, address, head, key)
+    match next {
+        Some(request): {
+            // This answer only says where the other one is.
+            return .Ok(.Some(request))
+        }
+        None: {}
+    }
+    const sent = parts.send(.Head(head = head))
+    sent else {
+        return .Err(.Gone)
+    }
+    const reading = spawn readBody($line, $extent, $parts)
+    const read = $reading.wait()
+    const rest = read else reason {
+        return .Err(reason)
+    }
+    const free = rest else {
+        return .Ok(.None)
+    }
+    // Bytes that nobody asked for could be taken for the next answer.
+    if isLasting && free.Len() == 0 {
+        const kept = kept { key = key line = free }
+        // When this fails, the client is closed and so is the connection.
+        discard errands.send(.keep(kept = kept))
+    }
+    .Ok(.None)
+}
+
+// Copies a request that can be sent again. The pieces of a body cannot.
+fn copyRequest(request Request) Option<Request> {
+    if isInPieces(request.Body) return .None
+    .Some(
+        Request {
+        Method = text.Copy(request.Method)
+        Address = text.Copy(request.Address)
+        Headers = request.Headers.Copy()
+        Body = copyBody(request.Body)
+        Limit = request.Limit
+        Links = request.Links
+    }
+    )
+}
+
+fn isLink(status u64) bool {
+    status == 301 || status == 302 || status == 303 || status == 307 ||
+        status == 308
+}
+
+// Makes the request for the address that an answer tells, if it does.
+fn nextRequest(
+    $again Option<Request>,
+    address uri.Uri,
+    head Head,
+    key String
+) Option<Request> {
+    if !isLink(head.Status) return .None
+    const words = head.Headers.At("location") else {
+        return .None
+    }
+    const parsed = uri.Parse(words)
+    const link = parsed else {
+        return .None
+    }
+    const known = again else {
+        return .None
+    }
+    var out = known
+    if out.Links == 0 return .None
+    out.Links -= 1
+    const place = address.Resolve(link)
+    const found = routeOf(place)
+    const route = found else {
+        return .None
+    }
+    out.Address = place.Text()
+    if route.key() != key {
+        // Secrets are for the server that they were given for.
+        out.Headers.Remove("authorization")
+        out.Headers.Remove("cookie")
+        out.Headers.Remove("host")
+    }
+    const isOld = head.Status == 301 || head.Status == 302
+    const isChanged = head.Status == 303 && out.Method != "HEAD" ||
+        isOld && out.Method == "POST"
+    if isChanged {
+        out.Method = "GET"
+        out.Body = .Empty
+        out.Headers.Remove("content-type")
+    }
+    .Some(out)
+}
+
+fn targetFor(route route, config Config) stream.Target {
+    var out = stream.To(route.host, route.port)
+    out.Timeout = config.Patience
+    if !route.isSecure return out
+    var secure = tls.To(route.host)
+    secure.Protocols.Push("http/1.1")
+    secure.Roots = text.Copy(config.Roots)
+    secure.IsUnchecked = config.IsUnchecked
+    out.Secure = .Some(secure)
+    out
+}
+
+// What comes before a body, and how to read the answer.
+struct lead {
+    data octets.Octets
+    method String
+    address String
+    // Tells whether the server is asked before the body is sent, because it is
+    // large.
+    isWaiting bool
+    isRepeatable bool
+}
+
+fn leadFor(request Request, route route) lead {
+    const isFlowing = isInPieces(request.Body)
+    const isWaiting = isFlowing || isLarge(request.Body)
+    lead {
+        data = request.head(route, isWaiting)
+        method = text.Copy(request.Method)
+        address = text.Copy(request.Address)
+        isWaiting = isWaiting
+        isRepeatable = !isFlowing && isRepeatable(request.Method)
+    }
+}
+
+methods lead {
+    fn copy(self) lead {
+        lead {
+            data = self.data.Copy()
+            method = text.Copy(self.method)
+            address = text.Copy(self.address)
+            isWaiting = self.isWaiting
+            isRepeatable = self.isRepeatable
+        }
+    }
+}
+
+// Sends a request over a connection that is there, or else over another one.
+task exchange(
+    $errands Sender<errand>,
+    $target stream.Target,
+    $key String,
+    $lead lead,
+    $body Body
+) Result<openingRead, Error> {
+    const asking = spawn reused($errands, $key)
+    const old = $asking.wait()
+    const line = old else {
+        const starting = spawn afresh($target, $lead, $body)
+        const started = $starting.wait()
+        return started
+    }
+    if !lead.isRepeatable {
+        // The server may just have closed it. A request that must not be sent
+        // twice only goes out when nothing speaks against it.
+        const trying = line.MoreWithin(time.Milliseconds(1))
+        const tried = $trying.wait()
+        match tried {
+            Ok(waited): {
+                const stream.Waited { Stream as still IsQuiet } = waited
+                if IsQuiet {
+                    const sending = spawn attempt($still, $lead, $body)
+                    const sent = $sending.wait()
+                    return sent
+                }
+            }
+            Err(reason): {}
+        }
+        const starting = spawn afresh($target, $lead, $body)
+        const started = $starting.wait()
+        return started
+    }
+    const spare = copyBody(body)
+    const sending = spawn attempt($line, lead.copy(), $spare)
+    const sent = $sending.wait()
+    match sent {
+        Ok(answer): .Ok(answer)
+        Err(reason): {
+            if !isLost(reason) return .Err(reason)
+            const starting = spawn afresh($target, $lead, $body)
+            const started = $starting.wait()
+            started
+        }
+    }
+}
+
+// Tells whether a connection has ended, as those do that waited for long.
+fn isLost(error Error) bool {
+    match error {
+        Network(reason): {
+            match reason {
+                Closed: true
+                Io: true
+                _: false
+            }
+        }
+        _: false
+    }
+}
+
+fn isInPieces(body Body) bool {
+    match body {
+        Pieces(source): true
+        _: false
+    }
+}
+
+fn isLarge(body Body) bool {
+    match body {
+        Whole(data): data.Len() > 1048576
+        _: false
+    }
+}
+
+// Copies a body that is not in pieces.
+fn copyBody(body Body) Body {
+    match body {
+        Whole(data): .Whole(data = data.Copy())
+        _: .Empty
+    }
+}
+
+task afresh(
+    $target stream.Target,
+    $lead lead,
+    $body Body
+) Result<openingRead, Error> {
+    const dialing = stream.Dial($target)
+    const dialed = $dialing.wait()
+    const line = dialed else reason {
+        return .Err(network($reason))
+    }
+    const sending = spawn attempt($line, $lead, $body)
+    const sent = $sending.wait()
+    sent
+}
+
+// Sends a request and reads the start of its answer.
+task attempt(
+    $line own stream.Stream,
+    $lead lead,
+    $body Body
+) Result<openingRead, Error> {
+    const lead { data method address isWaiting isRepeatable } = lead
+    if !isWaiting {
+        var all = data
+        match body {
+            Whole(more): {
+                all.Add(more)
+            }
+            _: {}
+        }
+        const writing = line.Write($all)
+        const written = $writing.wait()
+        const after = written else reason {
+            return .Err(network($reason))
+        }
+        const reading = spawn readAnswer($after, $method, $address)
+        const read = $reading.wait()
+        return read
+    }
+    const writing = line.Write($data)
+    const written = $writing.wait()
+    const after = written else reason {
+        return .Err(network($reason))
+    }
+    // Many servers say nothing to this, and are given the body after a while.
+    const waiting = after.MoreWithin(time.Seconds(1))
+    const waited = $waiting.wait()
+    const heard = waited else reason {
+        return .Err(network($reason))
+    }
+    const stream.Waited { Stream as still IsQuiet } = heard
+    var ready = still
+    if !IsQuiet {
+        const opening = spawn readOpening(
+            $ready,
+            text.Copy(method),
+            text.Copy(address)
+        )
+        const opened = $opening.wait()
+        const early = opened else reason {
+            return .Err(reason)
+        }
+        const openingRead { opening as start line as rest } = early
+        if start.head.Status >= 200 {
+            // It does not want the body, and so the connection is of no use.
+            const opening { head extent isLasting } = start
+            const last = opening {
+                head = head
+                extent = extent
+                isLasting = false
+            }
+            return .Ok(openingRead { opening = last line = rest })
+        }
+        ready = rest
+    }
+    const sending = spawn sendBody($ready, $body)
+    const sent = $sending.wait()
+    const done = sent else reason {
+        return .Err(reason)
+    }
+    const reading = spawn readAnswer($done, $method, $address)
+    const read = $reading.wait()
+    read
+}
+
+// Reads the start of an answer, and goes over those that only say to wait.
+task readAnswer(
+    $line own stream.Stream,
+    $method String,
+    $address String
+) Result<openingRead, Error> {
+    var current = line
+    var round = 0
+    while round < 16 {
+        const reading = spawn readOpening(
+            $current,
+            text.Copy(method),
+            text.Copy(address)
+        )
+        const read = $reading.wait()
+        const found = read else reason {
+            return .Err(reason)
+        }
+        if found.opening.head.Status >= 200 return .Ok(found)
+        if found.opening.head.Status == 101 {
+            return .Err(damaged("it changes to another protocol"))
+        }
+        const openingRead { opening line as rest } = found
+        current = rest
+        round += 1
+    }
+    .Err(damaged("it only says to wait"))
+}
+
+// Sends a large body in steps, for each of which there is patience.
+task sendBody(
+    $line own stream.Stream,
+    $body Body
+) Result<own stream.Stream, Error> {
+    match body {
+        Empty: .Ok(line)
+        Whole(data): {
+            var current = line
+            var at usize = 0
+            while at < data.Len() {
+                var end = at + 262144
+                if end > data.Len() {
+                    end = data.Len()
+                }
+                const writing = current.Write(data.Part(at, end))
+                const written = $writing.wait()
+                const after = written else reason {
+                    return .Err(network($reason))
+                }
+                current = after
+                at = end
+            }
+            .Ok(current)
+        }
+        Pieces(source): {
+            const sending = spawn sendPieces($line, $source)
+            const sent = $sending.wait()
+            sent
+        }
+    }
+}
+
+task sendPieces(
+    $line own stream.Stream,
+    $source Source
+) Result<own stream.Stream, Error> {
+    const Source { Feed Size } = source
+    const isCounted = Size.IsSome()
+    var left = sizeOr(Size, 0)
+    var current = line
+    while true {
+        const received = Feed.receive()
+        const next = received else {
+            return .Err(invalid("the body has ended too early"))
+        }
+        var piece = octets.New()
+        match next {
+            Data(data): {
+                piece = data
+            }
+            End: {
+                if left > 0 return .Err(invalid("the body is too short"))
+                if isCounted return .Ok(current)
+                const writing = current.Write(octets.FromText("0\r\n\r\n"))
+                const written = $writing.wait()
+                match written {
+                    Ok(after): {
+                        return .Ok(after)
+                    }
+                    Err(reason): {
+                        return .Err(network($reason))
+                    }
+                }
+            }
+        }
+        const size = u64.From(piece.Len())
+        // An empty piece would say that all is over.
+        if size == 0 {
+            continue
+        }
+        if isCounted {
+            if size > left return .Err(invalid("the body is too long"))
+            left -= size
+        } else {
+            piece = wrapped(piece)
+        }
+        const writing = current.Write($piece)
+        const written = $writing.wait()
+        const after = written else reason {
+            return .Err(network($reason))
+        }
+        current = after
+    }
+    .Ok(current)
+}
+
+fn sizeOr(size Option<u64>, other u64) u64 {
+    match size {
+        Some(known): known
+        None: other
+    }
+}
+
+// Puts the size of a piece before it.
+fn wrapped(piece octets.Octets) octets.Octets {
+    var size = octets.New()
+    size.PushBig(u64.From(piece.Len()), 8)
+    var out = octets.FromText(size.Hex())
+    out.AddText("\r\n")
+    out.Add(piece)
+    out.AddText("\r\n")
+    out
+}
